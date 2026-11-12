@@ -21,6 +21,18 @@ x-common: &common
     # whatever mode WANDB_MODE says, including disabled.
     WANDB_API_KEY: ${WANDB_API_KEY:-}
     WANDB_MODE: ${WANDB_MODE:-online}
+    # On a Windows (or macOS) bind mount the project shows up owned by root,
+    # while the container runs as uid 1000, so git refuses the repository
+    # ("dubious ownership") and W&B cannot record the commit of each run.
+    # Mark /workspace as safe through git's environment config; no rebuild.
+    # core.autocrlf matches Git for Windows' default: the checkout on the host
+    # has CRLF line endings, and without it git in the container reports every
+    # file as modified, so W&B would store a bogus diff with each run.
+    GIT_CONFIG_COUNT: "2"
+    GIT_CONFIG_KEY_0: safe.directory
+    GIT_CONFIG_VALUE_0: /workspace
+    GIT_CONFIG_KEY_1: core.autocrlf
+    GIT_CONFIG_VALUE_1: "true"
   # PyTorch DataLoader workers share memory through /dev/shm, which defaults to
   # a very small size in containers.
   shm_size: "8gb"
