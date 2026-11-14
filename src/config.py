@@ -33,7 +33,32 @@ def device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def amp_dtype(dev: torch.device, enabled: bool = True) -> torch.dtype | None:
+    """The mixed-precision type for this device, or None for full precision.
+
+    bfloat16 on a GPU that has it natively (Ampere and later): the range of
+    float32, so nothing else is needed. float16 on an older GPU (a GTX 1650 is
+    Turing): torch.cuda.is_bf16_supported() says True there too, but only
+    because it counts emulation, which measured slower than float32. On the CPU,
+    full precision.
+    """
+    if not enabled or dev.type != "cuda":
+        return None
+    return torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+
+
 def autocast(dev: torch.device, enabled: bool = True):
-    """bfloat16 on a GPU that has it (Ampere and later); full precision everywhere else."""
-    on = enabled and dev.type == "cuda" and torch.cuda.is_bf16_supported()
-    return torch.autocast(dev.type, dtype=torch.bfloat16, enabled=on)
+    """The forward pass in amp_dtype, or in full precision when that is None."""
+    dt = amp_dtype(dev, enabled)
+    return torch.autocast(dev.type, dtype=dt or torch.bfloat16, enabled=dt is not None)
+
+
+def grad_scaler(dev: torch.device, enabled: bool = True) -> torch.amp.GradScaler:
+    """Loss scaling, switched on for float16 only.
+
+    float16 has a 5-bit exponent: small gradients round to zero and those
+    weights stop learning. The scaler multiplies the loss before backward and
+    divides the gradients back before the step, and skips a step whose
+    gradients overflowed. With bfloat16 or full precision it does nothing.
+    """
+    return torch.amp.GradScaler("cuda", enabled=amp_dtype(dev, enabled) is torch.float16)

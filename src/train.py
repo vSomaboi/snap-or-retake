@@ -40,7 +40,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from src import tracking
-from src.config import autocast, device, load_config, seed_everything
+from src.config import amp_dtype, autocast, device, grad_scaler, load_config, seed_everything
 from src.data import TARGET, Photos, assign_folds, cache_path, train_table, worker_init
 from src.evaluate import predict, rmse
 from src.loss import loss_fn
@@ -146,6 +146,8 @@ def main() -> None:
                                          t.get("backbone_lr_mult", 1.0)), lr=t["lr"])
     total = t["epochs"] * len(train_dl)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
+    scaler = grad_scaler(dev, t["amp"])             # active with float16 only (src/config.py)
+    print(f"precision: {amp_dtype(dev, t['amp']) or torch.float32}")
 
     log = []
     for epoch in range(1, t["epochs"] + 1):
@@ -153,7 +155,7 @@ def main() -> None:
         start, losses = time.time(), []
         for x, y in train_dl:
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-            # The forward pass in bfloat16 where the GPU supports it (faster,
+            # The forward pass in bfloat16 or float16 (src/config.py: faster,
             # half the memory); the loss in full precision.
             with autocast(dev, t["amp"]):
                 logit = model(x)
@@ -161,11 +163,14 @@ def main() -> None:
             # stays in [0, 1] like the label, the loss is the square of the metric.
             loss = loss_fn(logit, y)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
             # Clipping the gradient norm at 1 stops a single bad batch from
-            # making a huge step; in a normal step it does nothing.
+            # making a huge step; in a normal step it does nothing. The
+            # gradients are unscaled first, so the clip sees their true size.
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             sched.step()
             losses.append(loss.item())
         # train_rmse is measured on augmented photographs while the weights were

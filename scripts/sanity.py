@@ -33,7 +33,7 @@ import time
 import numpy as np
 import torch
 
-from src.config import autocast, device, load_config, seed_everything
+from src.config import autocast, device, grad_scaler, load_config, seed_everything
 from src.data import TARGET, Photos, cache_path, train_table
 from src.loss import loss_fn, to_prediction
 from src.model import build_model
@@ -64,14 +64,16 @@ def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev) -> list[floa
     """Train on this one batch only: AdamW, no weight decay, no schedule; the loss before every step."""
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    scaler = grad_scaler(dev, amp)                  # float16 needs loss scaling, as in train.py
     losses = []
     for _ in range(steps):
         with autocast(dev, amp):
             logit = model(x)
         loss = loss_fn(logit, y)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
         losses.append(loss.item())
     return losses
 
