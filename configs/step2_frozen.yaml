@@ -1,0 +1,42 @@
+# Step 2: step 1 with the backbone frozen: a fixed ImageNet feature extractor, only the head learns.
+# Weights: timm `mobilenetv4_conv_small.e2400_r224_in1k` (MobileNetV4-Conv-Small,
+# ImageNet-1k, from huggingface.co/timm), as in step 1.
+# Changed from configs/step1_mnv4s.yaml, and why:
+#   freeze_backbone   no gradients and no backward pass in the backbone, its BatchNorm
+#                     kept in eval mode with the ImageNet statistics: does fine-tuning
+#                     the backbone matter, or are ImageNet's features enough?
+#   backbone_lr_mult  removed: nothing in the backbone learns
+# Everything else is step 1, so the step is one change.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 768                # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: mobilenetv4_conv_small.e2400_r224_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  freeze_backbone: true          # only the head learns (src/model.py, TimmNet)
+  dropout: 0.0                   # before the head, as in the reference
+  drop_path: 0.0                 # stochastic depth in the backbone: does nothing while frozen
+
+train:
+  epochs: 12
+  batch_size: 16
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in the reference
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: false
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off

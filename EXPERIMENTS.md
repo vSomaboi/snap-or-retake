@@ -19,7 +19,7 @@ table, marked "no", and the next step builds on the last one that did.
 |---|---|---|---|---|---|---|---|---|---|
 | 0 | the reference, your own run (about 0.194) | | `configs/reference.yaml` | 0.1736 | 0.1810 | 0.2342 | 0.1816 | **0.1968** | yes |
 | 1 | ImageNet-pretrained MobileNetV4-Conv-Small instead of SmallCNN, fine-tuned; backbone at 0.1 × lr, batch 16 | features learned on ImageNet should detect blur and fine detail better than a 25k-weight network trained from scratch on 1841 photographs | `configs/step1_mnv4s.yaml` | 0.1234 | 0.1269 | 0.1441 | 0.1200 | **0.1294** | yes |
-| 2 | | | | | | | | | |
+| 2 | step 1 with the backbone frozen (no gradients, BatchNorm kept at the ImageNet statistics); only the head learns | the usual transfer-learning baseline: 1841 photographs are few, and a fixed feature extractor cannot overfit them; tests whether fine-tuning the backbone is what helped | `configs/step2_frozen.yaml` | | | | | | |
 | 3 | | | | | | | | | |
 | 4 | | | | | | | | | |
 

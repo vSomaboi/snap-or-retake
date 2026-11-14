@@ -85,10 +85,17 @@ class SmallCNN(nn.Module):
 class TimmNet(nn.Module):
     measure_input_stats = False          # ImageNet statistics, fixed: see SmallCNN
 
-    def __init__(self, name, pretrained=True, dropout=0.0, drop_path=0.0, prior=0.5):
+    def __init__(self, name, pretrained=True, dropout=0.0, drop_path=0.0, prior=0.5,
+                 freeze_backbone=False):
         super().__init__()
         self.backbone = timm.create_model(name, pretrained=pretrained, in_chans=1,
                                           num_classes=0, global_pool="", drop_path_rate=drop_path)
+        # Frozen: the backbone is a fixed feature extractor. No gradients, no
+        # backward pass, and BatchNorm keeps the ImageNet running statistics
+        # (see train()); only the head learns.
+        self.freeze_backbone = freeze_backbone
+        if freeze_backbone:
+            self.backbone.requires_grad_(False)
         c = self.backbone.num_features
         self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(2 * c, 1)                     # avg + max pooling, as SmallCNN
@@ -99,8 +106,25 @@ class TimmNet(nn.Module):
         # initialised, the same way as SmallCNN's.
         init_head(self.head, prior)
 
+    def train(self, mode: bool = True):
+        """As nn.Module.train, but a frozen backbone stays in eval mode.
+
+        In train mode BatchNorm would normalise with the batch's statistics and
+        overwrite its running ones, even with requires_grad off: the backbone
+        would not be frozen.
+        """
+        super().train(mode)
+        if self.freeze_backbone:
+            self.backbone.eval()
+        return self
+
     def forward(self, x):
-        f = self.backbone.forward_features((x - self.in_mean) / self.in_std)
+        x = (x - self.in_mean) / self.in_std
+        if self.freeze_backbone:
+            with torch.no_grad():                # no activations kept for a backward pass
+                f = self.backbone.forward_features(x)
+        else:
+            f = self.backbone.forward_features(x)
         f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
         return self.head(self.drop(f)).squeeze(1)
 
@@ -112,7 +136,8 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Mo
         return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
     if arch == "timm":
         return TimmNet(m["name"], pretrained=pretrained and m.get("pretrained", True),
-                        dropout=m.get("dropout", 0.0), drop_path=m.get("drop_path", 0.0), prior=prior)
+                        dropout=m.get("dropout", 0.0), drop_path=m.get("drop_path", 0.0), prior=prior,
+                        freeze_backbone=m.get("freeze_backbone", False))
     raise ValueError(f"unknown model architecture {arch!r} in config")
 
 

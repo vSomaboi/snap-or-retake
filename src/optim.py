@@ -35,11 +35,13 @@ def param_groups(model: torch.nn.Module, weight_decay: float, lr: float,
     them, while the new head has to move fast. Each group carries its own
     `lr`; LambdaLR scales every group's starting lr by the same factor, so the
     ratio holds for the whole schedule. SmallCNN has no backbone, so the
-    reference gets the two groups it always had, at `lr`.
+    reference gets the two groups it always had, at `lr`. Frozen parameters
+    (requires_grad off) are left out.
     """
     groups = []
     for is_backbone, mult in ((True, backbone_lr_mult), (False, 1.0)):
-        ps = [p for n, p in model.named_parameters() if n.startswith("backbone.") == is_backbone]
+        ps = [p for n, p in model.named_parameters()
+              if n.startswith("backbone.") == is_backbone and p.requires_grad]
         groups += [{"params": [p for p in ps if p.ndim > 1], "weight_decay": weight_decay, "lr": lr * mult},
                    {"params": [p for p in ps if p.ndim <= 1], "weight_decay": 0.0, "lr": lr * mult}]
     return [g for g in groups if g["params"]]
