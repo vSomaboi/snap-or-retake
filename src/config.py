@@ -21,6 +21,12 @@ def seed_everything(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    # cuDNN otherwise may pick a non-deterministic backward for some layers
+    # (MobileNetV4's depthwise convolutions): two runs from one seed then
+    # differ, and no comparison of two runs means anything. Not slower on the
+    # GTX 1650 this was measured on.
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 def device() -> torch.device:

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import timm
 
 
 def conv_block(c_in: int, c_out: int, stride: int = 1, kernel: int = 3) -> nn.Sequential:
@@ -19,6 +20,20 @@ def conv_block(c_in: int, c_out: int, stride: int = 1, kernel: int = 3) -> nn.Se
         nn.BatchNorm2d(c_out),
         nn.ReLU(inplace=True),
     )
+
+
+def init_head(head: nn.Linear, prior: float) -> None:
+    """Tiny weights and the bias at logit(prior): the untrained network predicts the training mean.
+
+    With the sigmoid of src/loss.py, sigmoid(logit(prior)) = prior, whatever the
+    features are, so step 0 makes the error of the constant prediction instead
+    of a random one. For a pretrained backbone this also keeps the first,
+    large gradients of a random head from wrecking its weights. The clip keeps
+    the logarithm finite for a mean of 0 or 1.
+    """
+    p = min(max(float(prior), 1e-3), 1 - 1e-3)
+    nn.init.normal_(head.weight, std=1e-3)
+    nn.init.constant_(head.bias, math.log(p / (1 - p)))
 
 
 class SmallCNN(nn.Module):
@@ -35,6 +50,11 @@ class SmallCNN(nn.Module):
     deviation of the training pixels, stored in the checkpoint, so that
     prediction cannot forget to do it.
     """
+
+    # train.py and sanity.py measure in_mean / in_std on the training pixels
+    # only for networks that set this; a pretrained one keeps the statistics
+    # its weights were trained with.
+    measure_input_stats = True
 
     def __init__(self, widths=(8, 16, 32, 64), stem_stride: int = 4, stem_kernel: int = 7,
                  dropout: float = 0.0, prior: float = 0.5):
@@ -54,9 +74,7 @@ class SmallCNN(nn.Module):
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
-        p = min(max(float(prior), 1e-3), 1 - 1e-3)
-        nn.init.normal_(self.head.weight, std=1e-3)
-        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+        init_head(self.head, prior)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         f = self.features((x - self.in_mean) / self.in_std)
@@ -64,14 +82,43 @@ class SmallCNN(nn.Module):
         return self.head(self.drop(f)).squeeze(1)
 
 
-def build_model(cfg: dict, prior: float = 0.5) -> SmallCNN:
+class TimmNet(nn.Module):
+    measure_input_stats = False          # ImageNet statistics, fixed: see SmallCNN
+
+    def __init__(self, name, pretrained=True, dropout=0.0, drop_path=0.0, prior=0.5):
+        super().__init__()
+        self.backbone = timm.create_model(name, pretrained=pretrained, in_chans=1,
+                                          num_classes=0, global_pool="", drop_path_rate=drop_path)
+        c = self.backbone.num_features
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * c, 1)                     # avg + max pooling, as SmallCNN
+        # ImageNet statistics, collapsed to grey: the pretrained weights expect them
+        self.register_buffer("in_mean", torch.tensor(0.449))
+        self.register_buffer("in_std", torch.tensor(0.226))
+        # The backbone keeps its pretrained weights; only the new head is
+        # initialised, the same way as SmallCNN's.
+        init_head(self.head, prior)
+
+    def forward(self, x):
+        f = self.backbone.forward_features((x - self.in_mean) / self.in_std)
+        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        return self.head(self.drop(f)).squeeze(1)
+
+
+def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Module:
     m = cfg["model"]
-    return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
+    arch = m.get("arch", "smallcnn")
+    if arch == "smallcnn":
+        return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
+    if arch == "timm":
+        return TimmNet(m["name"], pretrained=pretrained and m.get("pretrained", True),
+                        dropout=m.get("dropout", 0.0), drop_path=m.get("drop_path", 0.0), prior=prior)
+    raise ValueError(f"unknown model architecture {arch!r} in config")
 
 
 def load_checkpoint(path: str | Path) -> tuple[nn.Module, dict]:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
-    model = build_model(cfg)
+    model = build_model(cfg, pretrained=False)
     model.load_state_dict(ck["state_dict"])
     return model, cfg

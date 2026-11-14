@@ -21,3 +21,10 @@ ipywidgets==8.1.5
 
 pytest==8.3.3
 ruff==0.6.9
+
+# Pretrained backbones. timm does not pin its own dependencies, and
+# huggingface_hub 1.x and later lack a function timm 1.0.11 imports: without
+# these two pins pretrained=True fails with "huggingface_hub not installed".
+timm==1.0.11
+huggingface_hub==0.26.2
+safetensors==0.4.5
