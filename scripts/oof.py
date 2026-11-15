@@ -55,7 +55,8 @@ def rmse(d: pd.DataFrame) -> float:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Out-of-fold RMSE of one experiment or the average of several")
     ap.add_argument("folders", nargs="+", help="model folders, each with the four fold *_val.csv files")
-    ap.add_argument("--against", default=None, help="another model folder to compare with")
+    ap.add_argument("--against", nargs="+", default=None,
+                    help="another model folder, or several (their average), to compare with")
     a = ap.parse_args()
 
     d = ensemble(a.folders)
@@ -66,11 +67,12 @@ def main() -> None:
     print(f"  out-of-fold: {rmse(d):.4f}")
 
     if a.against:
-        b = fold_predictions(a.against).loc[d.index]
+        b = ensemble(a.against).loc[d.index]
         diff = (d["pred"] - d[TARGET]) ** 2 - (b["pred"] - b[TARGET]) ** 2
         se = diff.std() / np.sqrt(len(diff))
-        print(f"against {Path(a.against).name} ({rmse(b):.4f}): squared error per photograph "
-              f"{diff.mean():+.5f} +- {se:.5f} ({diff.mean() / se:+.1f} standard errors; negative = better)")
+        z = f"{diff.mean() / se:+.1f} standard errors" if se > 0 else "identical predictions"
+        print(f"against {' + '.join(Path(f).name for f in a.against)} ({rmse(b):.4f}): squared error per "
+              f"photograph {diff.mean():+.5f} +- {se:.5f} ({z}; negative = better)")
 
 
 if __name__ == "__main__":

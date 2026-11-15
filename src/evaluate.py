@@ -10,14 +10,24 @@ from src.loss import to_prediction
 
 
 @torch.no_grad()
-def predict(model: nn.Module, loader, amp: bool = True) -> np.ndarray:
-    """Usability in [0, 1] for every photograph of the loader, in order."""
+def predict(model: nn.Module, loader, amp: bool = True, tta: bool = False) -> np.ndarray:
+    """Usability in [0, 1] for every photograph of the loader, in order.
+
+    With `tta` (test-time augmentation), each photograph is also predicted
+    mirrored left-right, as training showed it half the time, and the two
+    predictions are averaged. Each photograph is still predicted from itself
+    alone. Measured out of fold on the step 1 + step 3 ensemble: 0.1263 -> 0.1251.
+    """
     dev = device()
     model.to(dev).eval()
     out = []
     for x, _ in loader:
+        x = x.to(dev, non_blocking=True)
         with autocast(dev, amp):
-            out.append(to_prediction(model(x.to(dev, non_blocking=True))).cpu())
+            p = to_prediction(model(x))
+            if tta:
+                p = (p + to_prediction(model(torch.flip(x, dims=[3])))) / 2
+        out.append(p.cpu())
     return torch.cat(out).numpy()
 
 

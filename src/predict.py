@@ -2,8 +2,10 @@
 
     python -m src.predict models/reference/smallcnn_768_foldall_seed42.pt
     python -m src.predict a.pt b.pt c.pt --out submissions/ensemble.csv
+    python -m src.predict a.pt b.pt --tta --out submissions/ensemble_tta.csv
 
-With several checkpoints the predictions are averaged. Every photograph is
+With several checkpoints the predictions are averaged. --tta also predicts each
+photograph mirrored and averages the two (src/evaluate.py). Every photograph is
 predicted on its own; nothing about one test image influences another (rule
 "one image in, one prediction out").
 """
@@ -26,6 +28,7 @@ def main() -> None:
     ap.add_argument("--out", default="submissions/reference.csv")
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--tta", action="store_true", help="also predict each photograph mirrored, average the two")
     a = ap.parse_args()
 
     preds, sub = [], None
@@ -39,7 +42,7 @@ def main() -> None:
                              f"run python -m src.prepare first")
         dl = DataLoader(Photos(paths, size=cfg["data"]["image_size"]),
                         batch_size=a.batch_size, num_workers=a.workers)
-        preds.append(predict(model, dl, cfg["train"]["amp"]))
+        preds.append(predict(model, dl, cfg["train"]["amp"], tta=a.tta))
         print(f"{ck}: mean {preds[-1].mean():.4f}, sd {preds[-1].std():.4f}")
 
     sub[TARGET] = np.clip(np.mean(preds, axis=0), 0, 1).round(5)
