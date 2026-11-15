@@ -1,0 +1,45 @@
+# Step 6: step 1 with regularisation inside the network: dropout before the head, stochastic depth in the backbone.
+# Weights: timm `mobilenetv4_conv_small.e2400_r224_in1k` (MobileNetV4-Conv-Small,
+# ImageNet-1k, from huggingface.co/timm), as in step 1.
+# Changed from configs/step1_mnv4s.yaml, and why:
+#   dropout     0.2 on the pooled features before the head
+#   drop_path   0.1: timm skips each residual block at random during training, at a
+#               rate rising with depth to 0.1 (16 blocks in MobileNetV4-Conv-Small)
+#               Both against the overfitting of step 1 (train RMSE 0.07, validation
+#               0.12-0.16), without touching the input: every change to the input so
+#               far (steps 3, 4, 5) made the score worse. Both are off at prediction.
+#   amp         on, for speed only (float16 on this GPU), as since step 4
+# Steps 4 and 5 did not help, so this builds on step 1.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 768                # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: mobilenetv4_conv_small.e2400_r224_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  dropout: 0.2                   # before the head, training only
+  drop_path: 0.1                 # stochastic depth in the backbone, training only
+
+train:
+  epochs: 12
+  batch_size: 16
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in the reference
+  backbone_lr_mult: 0.1          # the pretrained backbone at lr * 0.1 = 2e-4
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 where native (Ampere+), float16 elsewhere (src/config.py)
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
