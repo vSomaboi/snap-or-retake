@@ -1,0 +1,46 @@
+# Step 7: step 1 with the head fed by every stage of the backbone, not only the last.
+# Weights: timm `mobilenetv4_conv_small.e2400_r224_in1k` (MobileNetV4-Conv-Small,
+# ImageNet-1k, from huggingface.co/timm), as in step 1.
+# Changed from configs/step1_mnv4s.yaml, and why:
+#   multi_stage  avg + max pooling of all five stages (32, 32, 64, 96, 960 channels),
+#                each normalised on its own, joined, then the head (src/model.py, TimmNet).
+#                From the quality-assessment literature: HyperIQA, StairIQA and DocIQ
+#                fuse early and late stages; DocIQ's ablation found it the largest gain
+#                (SRCC 0.870 -> 0.838 without it). Checked here first with a linear probe
+#                on the frozen backbone, group folds: last stage 0.177, all stages 0.163.
+#   amp          on, for speed only (float16 on this GPU), as since step 4
+# Steps 2-6 did not help, so this builds on step 1.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 768                # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: mobilenetv4_conv_small.e2400_r224_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  multi_stage: true              # the head sees every stage of the backbone (src/model.py)
+  dropout: 0.0                   # before the head, as in the reference
+  drop_path: 0.0                 # stochastic depth in the backbone: a later step, not this one
+
+train:
+  epochs: 12
+  batch_size: 16
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in the reference
+  backbone_lr_mult: 0.1          # the pretrained backbone at lr * 0.1 = 2e-4
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 where native (Ampere+), float16 elsewhere (src/config.py)
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off

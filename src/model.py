@@ -86,19 +86,36 @@ class TimmNet(nn.Module):
     measure_input_stats = False          # ImageNet statistics, fixed: see SmallCNN
 
     def __init__(self, name, pretrained=True, dropout=0.0, drop_path=0.0, prior=0.5,
-                 freeze_backbone=False):
+                 freeze_backbone=False, multi_stage=False):
         super().__init__()
-        self.backbone = timm.create_model(name, pretrained=pretrained, in_chans=1,
-                                          num_classes=0, global_pool="", drop_path_rate=drop_path)
+        # multi_stage: the head sees every stage of the backbone, not only the
+        # last. ImageNet's last stage is built to ignore blur and noise; the
+        # early stages see edges, strokes and grain, which is what the label
+        # is about. The quality-assessment networks fuse stages for this
+        # reason (HyperIQA, StairIQA, DocIQ, whose ablation found it the
+        # largest single gain), and a linear probe on the frozen
+        # MobileNetV4-Conv-Small here gave 0.163 with all stages against
+        # 0.177 with the last one.
+        self.multi_stage = multi_stage
+        if multi_stage:
+            self.backbone = timm.create_model(name, pretrained=pretrained, in_chans=1,
+                                              features_only=True, drop_path_rate=drop_path)
+            widths = self.backbone.feature_info.channels()
+            # The stages differ in scale and in width (32 ... 960 channels): each
+            # pooled stage is normalised on its own before they are joined.
+            self.stage_norms = nn.ModuleList(nn.LayerNorm(2 * c) for c in widths)
+        else:
+            self.backbone = timm.create_model(name, pretrained=pretrained, in_chans=1,
+                                              num_classes=0, global_pool="", drop_path_rate=drop_path)
+            widths = [self.backbone.num_features]
         # Frozen: the backbone is a fixed feature extractor. No gradients, no
         # backward pass, and BatchNorm keeps the ImageNet running statistics
         # (see train()); only the head learns.
         self.freeze_backbone = freeze_backbone
         if freeze_backbone:
             self.backbone.requires_grad_(False)
-        c = self.backbone.num_features
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Linear(2 * c, 1)                     # avg + max pooling, as SmallCNN
+        self.head = nn.Linear(2 * sum(widths), 1)           # avg + max pooling, as SmallCNN
         # ImageNet statistics, collapsed to grey: the pretrained weights expect them
         self.register_buffer("in_mean", torch.tensor(0.449))
         self.register_buffer("in_std", torch.tensor(0.226))
@@ -118,14 +135,23 @@ class TimmNet(nn.Module):
             self.backbone.eval()
         return self
 
+    def stages(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """The backbone's feature maps the head sees: every stage, or only the last."""
+        if self.multi_stage:
+            return self.backbone(x)
+        return [self.backbone.forward_features(x)]
+
     def forward(self, x):
         x = (x - self.in_mean) / self.in_std
         if self.freeze_backbone:
             with torch.no_grad():                # no activations kept for a backward pass
-                f = self.backbone.forward_features(x)
+                fs = self.stages(x)
         else:
-            f = self.backbone.forward_features(x)
-        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+            fs = self.stages(x)
+        pooled = [torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1) for f in fs]
+        if self.multi_stage:
+            pooled = [norm(p) for norm, p in zip(self.stage_norms, pooled, strict=True)]
+        f = torch.cat(pooled, dim=1)
         return self.head(self.drop(f)).squeeze(1)
 
 
@@ -137,7 +163,8 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Mo
     if arch == "timm":
         return TimmNet(m["name"], pretrained=pretrained and m.get("pretrained", True),
                         dropout=m.get("dropout", 0.0), drop_path=m.get("drop_path", 0.0), prior=prior,
-                        freeze_backbone=m.get("freeze_backbone", False))
+                        freeze_backbone=m.get("freeze_backbone", False),
+                        multi_stage=m.get("multi_stage", False))
     raise ValueError(f"unknown model architecture {arch!r} in config")
 
 
