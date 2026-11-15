@@ -62,16 +62,18 @@ def resize_photo(src: Path, dst: Path, size: int) -> None:
     im.save(dst, quality=95)
 
 
-def letterbox(path: Path, size: int) -> np.ndarray:
-    """The photograph as grey uint8 (size, size): long side scaled to `size`, centred on mid-grey.
+def letterbox(path: Path, size: int, scale: float = 1.0) -> np.ndarray:
+    """The photograph as grey uint8 (size, size): long side scaled to `size * scale`, centred on mid-grey.
 
     Area averaging when shrinking, so that fine blur survives the resize as
     well as it can; that blur is what the label is mostly about. Grey, as in
-    labs 3 and 4: the cache keeps the colour for whoever needs it.
+    labs 3 and 4: the cache keeps the colour for whoever needs it. A `scale`
+    below 1 (augmentation) shrinks the photograph within the same single
+    resize, so it adds no second interpolation.
     """
     im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     h, w = im.shape
-    s = size / max(h, w)
+    s = size * scale / max(h, w)
     if s != 1.0:
         im = cv2.resize(im, (round(w * s), round(h * s)),
                         interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
@@ -87,21 +89,36 @@ class Photos(Dataset):
 
     With `augment`, each photograph is mirrored left-right with probability
     1/2 and shifted by up to `max_shift` px (lab 4's "safe" augmentation).
+    Optionally also:
+      * shrunk to a random `min_scale`..1 of the square, inside the one resize
+        letterbox does anyway: the page smaller in the frame, as when the
+        photograph is taken from further away;
+      * rotated by a random multiple of 90 degrees (`rot90`), which only moves
+        pixels around: pages are photographed in every orientation.
     Nothing else: brightness, contrast and blur are what the label measures,
-    so changing them would make a training example with the wrong label.
+    so changing them would make a training example with the wrong label. For
+    the same reason no rotation by other angles and no zooming in: both
+    resample the pixels once more (softening them), and zooming in would cut
+    off part of the page the label is about.
     """
 
     def __init__(self, paths, targets=None, size: int = 768, augment: bool = False,
-                 max_shift: int = 16):
+                 max_shift: int = 16, min_scale: float = 1.0, rot90: bool = False):
         self.paths = list(paths)
         self.targets = None if targets is None else np.asarray(targets, np.float32)
         self.size, self.augment, self.max_shift = size, augment, max_shift
+        self.min_scale, self.rot90 = min_scale, rot90
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, i: int):
-        x = letterbox(self.paths[i], self.size)
+        # Random numbers are drawn only for the augmentations that are on, so a
+        # config without the new ones draws exactly what the reference drew.
+        scale = 1.0
+        if self.augment and self.min_scale < 1.0:
+            scale = np.random.uniform(self.min_scale, 1.0)
+        x = letterbox(self.paths[i], self.size, scale)
         if self.augment:
             if np.random.rand() < 0.5:
                 x = x[:, ::-1]
@@ -110,6 +127,8 @@ class Photos(Dataset):
                 pad = np.pad(x, s, constant_values=GREY)
                 dy, dx = np.random.randint(0, 2 * s + 1, size=2)
                 x = pad[dy:dy + self.size, dx:dx + self.size]
+            if self.rot90:
+                x = np.rot90(x, np.random.randint(4))
         x = torch.from_numpy(np.ascontiguousarray(x)[None]).float().div_(255)
         y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))
         return x, y

@@ -21,7 +21,7 @@ table, marked "no", and the next step builds on the last one that did.
 | 1 | ImageNet-pretrained MobileNetV4-Conv-Small instead of SmallCNN, fine-tuned; backbone at 0.1 × lr, batch 16 | features learned on ImageNet should detect blur and fine detail better than a 25k-weight network trained from scratch on 1841 photographs | `configs/step1_mnv4s.yaml` | 0.1234 | 0.1269 | 0.1441 | 0.1200 | **0.1294** | yes |
 | 2 | step 1 with the backbone frozen (no gradients, BatchNorm kept at the ImageNet statistics); only the head learns | the usual transfer-learning baseline: 1841 photographs are few, and a fixed feature extractor cannot overfit them; tests whether fine-tuning the backbone is what helped | `configs/step2_frozen.yaml` | 0.1809 | 0.1782 | 0.1858 | 0.1796 | **0.1815** | no |
 | 3 | step 1 at 1024 px instead of 768 (the resize cache itself, no downscale); float16 so batch 16 still fits | error analysis of step 1: the worst errors are pages small in the frame (text too small at 768 px, underestimated) and sensor noise (averaged away by the downscale, overestimated) | `configs/step3_1024.yaml` | 0.1223 | 0.1302 | 0.1514 | 0.1259 | **0.1339** | no* |
-| 4 | | | | | | | | | |
+| 4 | step 1 with geometric augmentation that keeps the label: shrink to 0.75–1 of the square (inside the one resize) and rotate by a random multiple of 90°, also float16, for speed only | step 1 overfits (train RMSE 0.07, validation 0.12–0.14) and underestimates pages small in the frame and some photographers across the board | `configs/step4_geomaug.yaml` | | | | | | |
 
 *Except for fp16, that we keep for the speed improvement.
 
