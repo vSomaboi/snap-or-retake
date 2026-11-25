@@ -143,48 +143,82 @@ def main() -> None:
 
     # --- 5. Optimiser and schedule. AdamW with decoupled weight decay; the
     # scheduler is stepped after every batch, so `total` counts batches.
+    scaler = grad_scaler(dev, t["amp"])             # active with float16 only (src/config.py)
+    print(f"precision: {amp_dtype(dev, t['amp']) or torch.float32}")
+    log = []
+
+    def run_epochs(opt, sched, epochs: int, phase: str) -> None:
+        """Train for `epochs` epochs with this optimiser and schedule, logging each one."""
+        for _ in range(epochs):
+            epoch = len(log) + 1
+            model.train()                           # BatchNorm uses batch statistics
+            start, losses = time.time(), []
+            for x, y in train_dl:
+                loss = train_step(opt, sched, x, y)
+                losses.append(loss)
+            # train_rmse is measured on augmented photographs while the weights were
+            # still changing, so it is only a rough guide; val_rmse (fold runs) is
+            # computed after the epoch on every photograph of the held-out fold.
+            row = {"epoch": epoch, "phase": phase, "train_rmse": math.sqrt(np.mean(losses)),
+                   "seconds": round(time.time() - start)}
+            if val_dl is not None:
+                row["val_rmse"] = rmse(va[TARGET], predict(model, val_dl, t["amp"]))
+            log.append(row)
+            tracking.log({k: v for k, v in row.items() if k != "phase"} | {"lr": sched.get_last_lr()[-1]})
+            print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}"
+                                   for k, v in row.items()), flush=True)
+
+    def train_step(opt, sched, x, y) -> float:
+        x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+        # The forward pass in bfloat16 or float16 (src/config.py: faster,
+        # half the memory); the loss in full precision.
+        with autocast(dev, t["amp"]):
+            logit = model(x)
+        # MSE on the sigmoid of the logit (src/loss.py): the prediction
+        # stays in [0, 1] like the label, the loss is the square of the metric.
+        loss = loss_fn(logit, y)
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        # Clipping the gradient norm at 1 stops a single bad batch from
+        # making a huge step; in a normal step it does nothing. The
+        # gradients are unscaled first, so the clip sees their true size.
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+        sched.step()
+        return loss.item()
+
+    # --- 5a. Linear probe first (LP-FT, Kumar et al. 2022), if the config asks
+    # for it. A head that starts near zero sends large, uninformative gradients
+    # into the pretrained backbone during the first steps of fine-tuning and
+    # distorts the features before the head has learned what to read from
+    # them. So the head first learns alone on the frozen backbone (no backward
+    # pass through it, BatchNorm on the ImageNet statistics: cheap, about 13 s
+    # an epoch at 768 px), with its own warm-up and cosine. Then the backbone
+    # is unfrozen and the fine-tuning below runs exactly as without the probe,
+    # with a fresh optimiser and the full schedule, starting from the probed head.
+    probe_epochs = t.get("probe_epochs", 0)
+    if probe_epochs:
+        if not hasattr(model, "freeze_backbone"):
+            raise ValueError("probe_epochs needs a pretrained backbone (model.arch: timm)")
+        model.freeze_backbone = True                # TimmNet: no_grad forward, backbone in eval mode
+        head = [p for n, p in model.named_parameters() if not n.startswith("backbone.")]
+        p_opt = torch.optim.AdamW([{"params": [p for p in head if p.ndim > 1], "weight_decay": t["weight_decay"]},
+                                   {"params": [p for p in head if p.ndim <= 1], "weight_decay": 0.0}],
+                                  lr=t.get("probe_lr", t["lr"]))
+        p_total = probe_epochs * len(train_dl)
+        p_sched = torch.optim.lr_scheduler.LambdaLR(p_opt, lambda s: lr_at(s, p_total, t["warmup"]))
+        print(f"linear probe: {probe_epochs} epochs, head only")
+        run_epochs(p_opt, p_sched, probe_epochs, "probe")
+        model.freeze_backbone = False
+
+    # --- 5b. Fine-tuning: the whole network.
     opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"],
                                          t.get("backbone_lr_mult", 1.0)), lr=t["lr"])
     total = t["epochs"] * len(train_dl)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
-    scaler = grad_scaler(dev, t["amp"])             # active with float16 only (src/config.py)
-    print(f"precision: {amp_dtype(dev, t['amp']) or torch.float32}")
-
-    log = []
-    for epoch in range(1, t["epochs"] + 1):
-        model.train()                               # BatchNorm uses batch statistics
-        start, losses = time.time(), []
-        for x, y in train_dl:
-            x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-            # The forward pass in bfloat16 or float16 (src/config.py: faster,
-            # half the memory); the loss in full precision.
-            with autocast(dev, t["amp"]):
-                logit = model(x)
-            # MSE on the sigmoid of the logit (src/loss.py): the prediction
-            # stays in [0, 1] like the label, the loss is the square of the metric.
-            loss = loss_fn(logit, y)
-            opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            # Clipping the gradient norm at 1 stops a single bad batch from
-            # making a huge step; in a normal step it does nothing. The
-            # gradients are unscaled first, so the clip sees their true size.
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(opt)
-            scaler.update()
-            sched.step()
-            losses.append(loss.item())
-        # train_rmse is measured on augmented photographs while the weights were
-        # still changing, so it is only a rough guide; val_rmse (fold runs) is
-        # computed after the epoch on every photograph of the held-out fold.
-        row = {"epoch": epoch, "train_rmse": math.sqrt(np.mean(losses)),
-               "seconds": round(time.time() - start)}
-        if val_dl is not None:
-            row["val_rmse"] = rmse(va[TARGET], predict(model, val_dl, t["amp"]))
-        log.append(row)
-        tracking.log({**row, "lr": sched.get_last_lr()[-1]})
-        print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}"
-                               for k, v in row.items()), flush=True)
+    run_epochs(opt, sched, t["epochs"], "finetune")
 
     # --- 6. Outputs. The model after the last epoch is kept, never the epoch
     # with the best validation score: picking the best epoch on the fold you
