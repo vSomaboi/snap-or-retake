@@ -41,7 +41,7 @@ from torch.utils.data import DataLoader
 
 from src import tracking
 from src.config import amp_dtype, autocast, device, grad_scaler, load_config, seed_everything
-from src.data import TARGET, Photos, assign_folds, cache_path, train_table, worker_init
+from src.data import TARGET, Photos, assign_folds, cache_path, make_photos, train_table, worker_init
 from src.evaluate import predict, rmse
 from src.loss import loss_fn
 from src.model import build_model
@@ -113,10 +113,10 @@ def main() -> None:
     # batch, so that every step's gradient is averaged over the same number of
     # photographs. The generator seeds the shuffling, worker_init the
     # augmentation in each worker process.
+    # With data.tile the photographs are read at their own resolution from
+    # raw/ and cut into tiles instead (src/data.py, tiles).
     def loader(rows, augment):
-        ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
-                    size=d["image_size"], augment=augment, max_shift=t["max_shift"],
-                    min_scale=t.get("min_scale", 1.0), rot90=t.get("rot90", False))
+        ds = make_photos(cfg, "train", rows["image_id"], rows[TARGET], augment=augment)
         g = torch.Generator().manual_seed(cfg["seed"])
         return DataLoader(ds, batch_size=t["batch_size"], shuffle=augment, drop_last=augment,
                           num_workers=t["num_workers"], pin_memory=True, generator=g,
@@ -144,6 +144,11 @@ def main() -> None:
     # --- 5. Optimiser and schedule. AdamW with decoupled weight decay; the
     # scheduler is stepped after every batch, so `total` counts batches.
     scaler = grad_scaler(dev, t["amp"])             # active with float16 only (src/config.py)
+    # Gradient accumulation: the gradients of `accum` batches are summed
+    # before one optimiser step, so a batch that must be small to fit the GPU
+    # (tiles) still gives the step of a larger one. 1 = a step every batch.
+    accum = t.get("accum_steps", 1)
+    steps_per_epoch = math.ceil(len(train_dl) / accum)
     print(f"precision: {amp_dtype(dev, t['amp']) or torch.float32}")
     log = []
 
@@ -153,9 +158,9 @@ def main() -> None:
             epoch = len(log) + 1
             model.train()                           # BatchNorm uses batch statistics
             start, losses = time.time(), []
-            for x, y in train_dl:
-                loss = train_step(opt, sched, x, y)
-                losses.append(loss)
+            for j, (x, y) in enumerate(train_dl):
+                last = (j + 1) % accum == 0 or j + 1 == len(train_dl)
+                losses.append(train_step(opt, sched, x, y, last))
             # train_rmse is measured on augmented photographs while the weights were
             # still changing, so it is only a rough guide; val_rmse (fold runs) is
             # computed after the epoch on every photograph of the held-out fold.
@@ -168,7 +173,8 @@ def main() -> None:
             print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}"
                                    for k, v in row.items()), flush=True)
 
-    def train_step(opt, sched, x, y) -> float:
+    def train_step(opt, sched, x, y, step: bool = True) -> float:
+        """Forward and backward for one batch; the optimiser steps only when `step` (accumulation)."""
         x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
         # The forward pass in bfloat16 or float16 (src/config.py: faster,
         # half the memory); the loss in full precision.
@@ -177,8 +183,9 @@ def main() -> None:
         # MSE on the sigmoid of the logit (src/loss.py): the prediction
         # stays in [0, 1] like the label, the loss is the square of the metric.
         loss = loss_fn(logit, y)
-        opt.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
+        scaler.scale(loss / accum).backward()
+        if not step:
+            return loss.item()
         # Clipping the gradient norm at 1 stops a single bad batch from
         # making a huge step; in a normal step it does nothing. The
         # gradients are unscaled first, so the clip sees their true size.
@@ -187,6 +194,7 @@ def main() -> None:
         scaler.step(opt)
         scaler.update()
         sched.step()
+        opt.zero_grad(set_to_none=True)
         return loss.item()
 
     # --- 5a. Linear probe first (LP-FT, Kumar et al. 2022), if the config asks
@@ -207,7 +215,7 @@ def main() -> None:
         p_opt = torch.optim.AdamW([{"params": [p for p in head if p.ndim > 1], "weight_decay": t["weight_decay"]},
                                    {"params": [p for p in head if p.ndim <= 1], "weight_decay": 0.0}],
                                   lr=t.get("probe_lr", t["lr"]))
-        p_total = probe_epochs * len(train_dl)
+        p_total = probe_epochs * steps_per_epoch
         p_sched = torch.optim.lr_scheduler.LambdaLR(p_opt, lambda s: lr_at(s, p_total, t["warmup"]))
         print(f"linear probe: {probe_epochs} epochs, head only")
         run_epochs(p_opt, p_sched, probe_epochs, "probe")
@@ -216,7 +224,7 @@ def main() -> None:
     # --- 5b. Fine-tuning: the whole network.
     opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"],
                                          t.get("backbone_lr_mult", 1.0)), lr=t["lr"])
-    total = t["epochs"] * len(train_dl)
+    total = t["epochs"] * steps_per_epoch
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
     run_epochs(opt, sched, t["epochs"], "finetune")
 

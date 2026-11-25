@@ -52,6 +52,13 @@ def cache_path(cfg: dict, split: str, image_id: str) -> Path:
     return Path(cfg["data"]["work"]) / f"{split}_{cfg['data']['cache_size']}" / f"{image_id}.jpg"
 
 
+def photo_path(cfg: dict, split: str, image_id: str) -> Path:
+    """Where the network's input is read from: the original photograph when tiling, else the resized copy."""
+    if cfg["data"].get("tile"):
+        return Path(cfg["data"]["raw"]) / split / f"{image_id}.jpg"
+    return cache_path(cfg, split, image_id)
+
+
 def resize_photo(src: Path, dst: Path, size: int) -> None:
     """Long side to `size` px, aspect kept. Used for training and test photographs alike."""
     im = Image.open(src)
@@ -84,6 +91,45 @@ def letterbox(path: Path, size: int, scale: float = 1.0) -> np.ndarray:
     return out
 
 
+def tile_starts(length: int, tile: int, n: int) -> list[int]:
+    """`n` tile positions spread evenly from one edge to the other, so that they cover all of `length`."""
+    if n * tile < length:
+        raise ValueError(f"{n} tiles of {tile} px cannot cover {length} px")
+    if n == 1:
+        return [(length - tile) // 2]
+    return [round(i * (length - tile) / (n - 1)) for i in range(n)]
+
+
+def tiles(path: Path, tile: int, grid: tuple[int, int], mirror: bool = False) -> np.ndarray:
+    """The photograph at its own resolution, as grey uint8 tiles (n, tile, tile) that cover all of it.
+
+    No resize at all: the letters are seen with every pixel the camera
+    recorded, and no padding around the page, so the shape of a letterbox
+    border can no longer tell the network which camera (and so which
+    photographer) took it. `grid` is the number of tiles along the long and
+    the short side, the same for every photograph, so the number of tiles
+    says nothing either; neighbouring tiles overlap where the side is shorter
+    than the tiles. Nothing is cut off, so the label (the whole page's OCR
+    error) stays true. A side shorter than one tile (only some downscaled
+    training photographs) is padded with grey. `mirror` flips the photograph
+    left-right before tiling; the tile positions are symmetric, so this gives
+    exactly the tiles of the mirrored photograph.
+    """
+    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if mirror:
+        im = im[:, ::-1]
+    h, w = im.shape
+    if h < tile or w < tile:
+        H, W = max(h, tile), max(w, tile)
+        out = np.full((H, W), GREY, np.uint8)
+        out[(H - h) // 2:(H - h) // 2 + h, (W - w) // 2:(W - w) // 2 + w] = im
+        im, h, w = out, H, W
+    n_long, n_short = grid
+    ny, nx = (n_long, n_short) if h >= w else (n_short, n_long)
+    return np.stack([im[y:y + tile, x:x + tile]
+                     for y in tile_starts(h, tile, ny) for x in tile_starts(w, tile, nx)])
+
+
 class Photos(Dataset):
     """Photographs from the resize cache, letterboxed, as float tensors (1, size, size) in [0, 1].
 
@@ -100,10 +146,18 @@ class Photos(Dataset):
     the same reason no rotation by other angles and no zooming in: both
     resample the pixels once more (softening them), and zooming in would cut
     off part of the page the label is about.
+
+    With `tile`, each photograph is instead the stack of tiles of `tiles()`,
+    a tensor (n, 1, tile, tile), and the only augmentation is the mirror: a
+    shift would move the tiles off the edge of the page.
     """
 
     def __init__(self, paths, targets=None, size: int = 768, augment: bool = False,
-                 max_shift: int = 16, min_scale: float = 1.0, rot90: bool = False):
+                 max_shift: int = 16, min_scale: float = 1.0, rot90: bool = False,
+                 tile: int | None = None, grid: tuple[int, int] = (3, 2)):
+        if tile and (min_scale < 1.0 or rot90):
+            raise ValueError("tiling supports the mirror only, not min_scale or rot90")
+        self.tile, self.grid = tile, tuple(grid)
         self.paths = list(paths)
         self.targets = None if targets is None else np.asarray(targets, np.float32)
         self.size, self.augment, self.max_shift = size, augment, max_shift
@@ -113,6 +167,11 @@ class Photos(Dataset):
         return len(self.paths)
 
     def __getitem__(self, i: int):
+        y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))
+        if self.tile:
+            mirror = self.augment and np.random.rand() < 0.5
+            x = tiles(self.paths[i], self.tile, self.grid, mirror)
+            return torch.from_numpy(np.ascontiguousarray(x)[:, None]).float().div_(255), y
         # Random numbers are drawn only for the augmentations that are on, so a
         # config without the new ones draws exactly what the reference drew.
         scale = 1.0
@@ -130,8 +189,24 @@ class Photos(Dataset):
             if self.rot90:
                 x = np.rot90(x, np.random.randint(4))
         x = torch.from_numpy(np.ascontiguousarray(x)[None]).float().div_(255)
-        y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))
         return x, y
+
+
+def make_photos(cfg: dict, split: str, image_ids, targets=None, augment: bool = False) -> Photos:
+    """The dataset of these photographs exactly as the config prepares them, for training and prediction alike."""
+    d, t = cfg["data"], cfg["train"]
+    return Photos([photo_path(cfg, split, i) for i in image_ids], targets, size=d["image_size"],
+                  augment=augment, max_shift=t["max_shift"], min_scale=t.get("min_scale", 1.0),
+                  rot90=t.get("rot90", False), tile=d.get("tile"), grid=d.get("tile_grid", (3, 2)))
+
+
+def photos_per_batch(cfg: dict, batch_size: int) -> int:
+    """A prediction batch size given in images of the old size, divided among the tiles when tiling."""
+    d = cfg["data"]
+    if not d.get("tile"):
+        return batch_size
+    g = d.get("tile_grid", (3, 2))
+    return max(1, batch_size // (g[0] * g[1]))
 
 
 def worker_init(worker_id: int) -> None:

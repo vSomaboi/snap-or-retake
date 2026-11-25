@@ -1,0 +1,63 @@
+# Step 11: step 9's best single member (step 1) at the photograph's own
+# resolution, cut into tiles instead of shrunk and letterboxed.
+# Changed from configs/step1_mnv4s.yaml, and why:
+#   data.tile       each photograph is read from raw/ (long side 2048 px, no
+#                   resize) and cut into 800 px tiles that cover all of it,
+#                   neighbours overlapping (src/data.py, tiles). The backbone
+#                   sees every tile, the pooling runs over all tiles at once,
+#                   and the head makes one prediction per photograph.
+#                   Two reasons: (1) the label is the OCR error of the page,
+#                   and at 768 px the letters are 2.7x smaller than the camera
+#                   recorded them; (2) without a letterbox the network cannot
+#                   read the camera from the shape of the grey border. Step 9
+#                   is much worse on the rarer cameras (aspect 0.56: RMSE
+#                   0.132, aspect 0.46: 0.200, underestimated by 0.04-0.11),
+#                   and they are a third of the test set against a tenth of
+#                   the training set.
+#   data.tile_grid  3 tiles along the long side, 2 along the short one, for
+#                   every photograph: 3 x 800 >= 2048 and 2 x 800 >= 1542, the
+#                   largest sides here, so nothing is cut off and the label
+#                   stays true; the same count for every camera
+#   batch_size      4 photographs = 24 tiles fit the 4 GB GPU in float16 ...
+#   accum_steps     ... and 4 of them make each optimiser step, so a step is
+#                   still averaged over 16 photographs, as in step 1
+#   max_shift       not used: tiling mirrors only (a shift would push tiles
+#                   off the page)
+#   amp             float16, for speed (kept since step 3)
+# Everything else is step 1.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # not read when tiling
+  cache_size: 1024
+  image_size: 800                # the tile side; only names the run when tiling
+  tile: 800                      # tile side in the photograph's own pixels
+  tile_grid: [3, 2]              # tiles along the long side, along the short side
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: mobilenetv4_conv_small.e2400_r224_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  dropout: 0.0
+  drop_path: 0.0
+
+train:
+  epochs: 12
+  batch_size: 4                  # photographs per batch (x 6 tiles)
+  accum_steps: 4                 # batches per optimiser step: 16 photographs, as in step 1
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in the reference
+  backbone_lr_mult: 0.1          # the pretrained backbone at lr * 0.1 = 2e-4
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # ignored when tiling: mirror only
+  amp: true                      # float16 on this GPU (src/config.py), for speed
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off

@@ -19,7 +19,7 @@ from pathlib import Path
 import pandas as pd
 from torch.utils.data import DataLoader
 
-from src.data import Photos, assign_folds, cache_path, train_table
+from src.data import assign_folds, make_photos, photos_per_batch, train_table
 from src.evaluate import predict
 from src.model import load_checkpoint
 
@@ -49,8 +49,8 @@ def main() -> None:
         saved = pd.read_csv(ck.with_name(ck.stem + "_val.csv"))
         if list(saved["image_id"]) != list(va["image_id"]):
             sys.exit(f"{ck.name}: the fold's photographs differ from its saved validation file")
-        dl = DataLoader(Photos([cache_path(cfg, "train", i) for i in va["image_id"]], size=cfg["data"]["image_size"]),
-                        batch_size=a.batch_size, num_workers=a.workers)
+        dl = DataLoader(make_photos(cfg, "train", va["image_id"]),
+                        batch_size=photos_per_batch(cfg, a.batch_size), num_workers=a.workers)
         res = saved.drop(columns="pred").assign(pred=predict(model, dl, cfg["train"]["amp"], tta=a.tta))
         res.to_csv(out / f"{ck.stem}_val.csv", index=False)
         print(f"fold {k}: {len(res)} photographs -> {out / (ck.stem + '_val.csv')}")

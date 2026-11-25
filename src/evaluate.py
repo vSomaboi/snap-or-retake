@@ -26,7 +26,7 @@ def predict(model: nn.Module, loader, amp: bool = True, tta: bool = False) -> np
         with autocast(dev, amp):
             p = to_prediction(model(x))
             if tta:
-                p = (p + to_prediction(model(torch.flip(x, dims=[3])))) / 2
+                p = (p + to_prediction(model(torch.flip(x, dims=[-1])))) / 2   # width: last dim, tiled or not
         out.append(p.cpu())
     return torch.cat(out).numpy()
 

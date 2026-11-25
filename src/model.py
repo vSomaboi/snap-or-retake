@@ -142,13 +142,25 @@ class TimmNet(nn.Module):
         return [self.backbone.forward_features(x)]
 
     def forward(self, x):
+        # A tiled photograph comes as (batch, tiles, 1, H, W): every tile goes
+        # through the backbone on its own, and the pooling below runs over the
+        # tiles as well as the positions, as if over one feature map of the
+        # whole photograph. The head sees one vector per photograph either way.
+        tiled = x.ndim == 5
+        if tiled:
+            b, n = x.shape[:2]
+            x = x.flatten(0, 1)
         x = (x - self.in_mean) / self.in_std
         if self.freeze_backbone:
             with torch.no_grad():                # no activations kept for a backward pass
                 fs = self.stages(x)
         else:
             fs = self.stages(x)
-        pooled = [torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1) for f in fs]
+        if tiled:
+            fs = [f.unflatten(0, (b, n)) for f in fs]
+            pooled = [torch.cat([f.mean((1, 3, 4)), f.amax((1, 3, 4))], dim=1) for f in fs]
+        else:
+            pooled = [torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1) for f in fs]
         if self.multi_stage:
             pooled = [norm(p) for norm, p in zip(self.stage_norms, pooled, strict=True)]
         f = torch.cat(pooled, dim=1)
