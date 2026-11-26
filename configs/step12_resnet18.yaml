@@ -1,0 +1,38 @@
+# Step 12 (lab 6): an ImageNet ResNet-18 from torchvision (src/model.py, PretrainedCNN), fully fine-tuned.
+# python -m src.train --fold 0 --config configs/step12_resnet18.yaml --out models/step12_resnet18
+# Lab 6's configs/resnet18.yaml, adapted to this repository:
+#   backbone_lr_mult  this repository's name for lab 6's backbone_lr
+#   amp               off: no bfloat16 / tensor cores on a GTX 1650, and steps are compared in fp32
+# Compared against step 1 (MobileNetV4-Conv-Small, single model, no TTA): another pretrained backbone.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py (the same as the reference's)
+  cache_size: 1024               # long side of the resized copies
+  image_size: 512                # lab 6: 512 px (the reference: 768)
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  name: resnet18                 # no arch: a torchvision PretrainedCNN (resnet18 | resnet34 | resnet50)
+  pretrained: true               # false: the same network from random weights
+  freeze: none                   # none | trunk (only layer4 and the head learn) | backbone (only the head)
+  dropout: 0.0
+
+train:
+  epochs: 12
+  batch_size: 16                 # if a 4 GB GPU runs out of memory: 8, and say so in the log
+  lr: 3.0e-4                     # the head's learning rate (the reference: 2.0e-3)
+  backbone_lr_mult: 1.0          # the backbone learns at lr x backbone_lr_mult
+  weight_decay: 0.01             # the reference: 0.05
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: false
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off

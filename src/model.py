@@ -11,6 +11,11 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import timm
+from torchvision import models
+
+# lab 6: the statistics the ImageNet networks were trained with, per RGB channel
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 def conv_block(c_in: int, c_out: int, stride: int = 1, kernel: int = 3) -> nn.Sequential:
@@ -167,11 +172,71 @@ class TimmNet(nn.Module):
         return self.head(self.drop(f)).squeeze(1)
 
 
+def split_backbone(arch: str, pretrained: bool) -> tuple[nn.Module, nn.Module, int]:
+    """A torchvision ImageNet network cut in two: the trunk, the last stage, and that stage's width."""
+    net = getattr(models, arch)(weights="DEFAULT" if pretrained else None)   # None: random weights
+    if arch.startswith("resnet"):
+        trunk = nn.Sequential(net.conv1, net.bn1, net.relu, net.maxpool,
+                              net.layer1, net.layer2, net.layer3)
+        return trunk, net.layer4, net.fc.in_features
+    raise ValueError(f"unknown backbone {arch!r}")
+
+
+class PretrainedCNN(nn.Module):
+    """Lab 6: a torchvision ImageNet network with its classifier replaced by lab 4's head: one logit.
+
+    The body is cut into a trunk (input block + layer1-3) and a tail (layer4)
+    so that `freeze` can keep either or both at their ImageNet weights.
+    """
+
+    measure_input_stats = False          # ImageNet statistics, fixed buffers: see SmallCNN
+
+    def __init__(self, arch: str = "resnet18", pretrained: bool = True, freeze: str = "none",
+                 dropout: float = 0.0, prior: float = 0.5):
+        super().__init__()
+        self.trunk, self.tail, width = split_backbone(arch, pretrained)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * width, 1)                  # avg + max pooling, as SmallCNN
+        self.register_buffer("rgb_mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1))
+        self.register_buffer("rgb_std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1))
+        init_head(self.head, prior)
+
+        # the parts that do not learn; a typo in the config raises KeyError
+        self.frozen = {"none": [], "trunk": [self.trunk],
+                       "backbone": [self.trunk, self.tail]}[freeze]
+        for part in self.frozen:
+            part.requires_grad_(False)
+
+    def train(self, mode: bool = True) -> "PretrainedCNN":
+        """As nn.Module.train, but frozen parts stay in eval mode: BatchNorm keeps ImageNet's statistics."""
+        super().train(mode)
+        for part in self.frozen:
+            part.eval()
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (N, 1, H, W) grey photographs in [0, 1], as Photos returns them
+        x = (x.expand(-1, 3, -1, -1) - self.rgb_mean) / self.rgb_std
+        f = self.tail(self.trunk(x))
+        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        return self.head(self.drop(f)).squeeze(1)
+
+
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Module:
+    """The network the config names. `pretrained=False` only skips the ImageNet download
+    (load_checkpoint overwrites every weight anyway).
+
+    model.arch: timm -> TimmNet; otherwise model.name: smallcnn (or absent, the
+    reference) -> SmallCNN, any other name -> a torchvision PretrainedCNN (lab 6).
+    """
     m = cfg["model"]
     arch = m.get("arch", "smallcnn")
-    if arch == "smallcnn":
+    name = m.get("name", "smallcnn")
+    if arch == "smallcnn" and name == "smallcnn":
         return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
+    if arch in ("smallcnn", "torchvision"):
+        return PretrainedCNN(name, pretrained=pretrained and m.get("pretrained", True),
+                             freeze=m.get("freeze", "none"), dropout=m.get("dropout", 0.0), prior=prior)
     if arch == "timm":
         return TimmNet(m["name"], pretrained=pretrained and m.get("pretrained", True),
                         dropout=m.get("dropout", 0.0), drop_path=m.get("drop_path", 0.0), prior=prior,

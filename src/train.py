@@ -61,12 +61,11 @@ def pixel_stats(ds: Photos, n: int = 200) -> tuple[float, float]:
 
 
 def run_tag(cfg: dict) -> str:
-    """The network's short name for file names: `smallcnn`, or the timm model without its weight tag.
+    """The network's short name for file names: `smallcnn`, `resnet18`, or the timm model without its weight tag.
 
     mobilenetv4_conv_small.e2400_r224_in1k -> mobilenetv4_conv_small
     """
-    m = cfg["model"]
-    return m["name"].split(".")[0] if m.get("arch", "smallcnn") == "timm" else "smallcnn"
+    return cfg["model"].get("name", "smallcnn").split(".")[0]
 
 
 def main() -> None:
@@ -138,7 +137,8 @@ def main() -> None:
                                        size=d["image_size"]))
         model.in_mean.fill_(mean)
         model.in_std.fill_(std)
-    print(f"input standardised with mean {float(model.in_mean):.3f}, sd {float(model.in_std):.3f}")
+    if hasattr(model, "in_mean"):                   # PretrainedCNN: per-channel ImageNet buffers instead
+        print(f"input standardised with mean {float(model.in_mean):.3f}, sd {float(model.in_std):.3f}")
     model.to(dev)
 
     # --- 5. Optimiser and schedule. AdamW with decoupled weight decay; the
