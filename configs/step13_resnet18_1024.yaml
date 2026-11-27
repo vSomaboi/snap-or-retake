@@ -1,0 +1,40 @@
+# Step 13: step 12 (ImageNet ResNet-18, torchvision PretrainedCNN, fully fine-tuned) at 1024 px instead of 512.
+# python -m src.train --fold 0 --config configs/step13_resnet18_1024.yaml --out models/step13_resnet18_1024
+# Changed from configs/step12_resnet18.yaml, and why:
+#   image_size      1024: the resize cache itself, no further downscale; the lab trial gained 0.148 -> 0.139 at 768
+#   batch_size      16 as step 12; activations grow 4x with the pixels (~0.6 GB per photograph in fp32),
+#                   about 10 GB per batch: fits a 16 GB Kaggle T4, not a 4 GB GTX 1650. If it runs out of
+#                   memory: batch_size 8 with accum_steps 2 (16 per optimiser step), and say so in the log.
+# amp stays off: steps are compared in fp32.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py (the same as the reference's)
+  cache_size: 1024               # long side of the resized copies
+  image_size: 1024               # step 13: the resize cache itself, no downscale (step 12: 512)
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  name: resnet18                 # no arch: a torchvision PretrainedCNN (resnet18 | resnet34 | resnet50)
+  pretrained: true               # false: the same network from random weights
+  freeze: none                   # none | trunk (only layer4 and the head learn) | backbone (only the head)
+  dropout: 0.0
+
+train:
+  epochs: 12
+  batch_size: 16                 # if a 4 GB GPU runs out of memory: 8, and say so in the log
+  lr: 3.0e-4                     # the head's learning rate (the reference: 2.0e-3)
+  backbone_lr_mult: 1.0          # the backbone learns at lr x backbone_lr_mult
+  weight_decay: 0.01             # the reference: 0.05
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: false
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
