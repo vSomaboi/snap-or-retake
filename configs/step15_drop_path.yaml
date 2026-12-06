@@ -1,0 +1,44 @@
+# Step 15: step 14 with stochastic depth (drop_path 0.1) in the ConvNeXt-tiny backbone.
+# python -m src.train --fold 0 --config configs/step15_drop_path.yaml --out models/step15_drop_path
+# Changed from configs/step14_convnext_tiny.yaml, and why:
+#   model.drop_path 0.1: each residual block of the backbone is skipped for a random 0-10 % of the
+#                   photographs of a batch (the deeper the block, the more often; all blocks run at
+#                   prediction). Step 14 overfits (train RMSE ~0.08, validation ~0.12), and 0.1 is the
+#                   rate these ConvNeXt-tiny weights were pretrained with on ImageNet, so the network is
+#                   used to it. Step 6 tried it on MobileNetV4-Conv-Small together with dropout 0.2 and
+#                   lost; this is drop_path alone, on a network 11 x larger.
+# Everything else is step 14, so the step is one change.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 768                # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: convnext_tiny.fb_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  dropout: 0.0                   # before the head, as in step 1
+  drop_path: 0.1                 # stochastic depth in the backbone: the change of this step
+
+train:
+  epochs: 12
+  batch_size: 8                  # step 1: 16; see accum_steps
+  accum_steps: 2                 # batches per optimiser step: 16 photographs, as in step 1
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in step 1
+  backbone_lr_mult: 0.1          # the pretrained backbone at lr * 0.1 = 2e-4 (the lab's trial: 3e-4)
+  weight_decay: 0.05             # AdamW, on weights only; ConvNeXt's own pretraining value too
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # float16 on a T4 (no bfloat16 there): tensor cores, half the activations
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
