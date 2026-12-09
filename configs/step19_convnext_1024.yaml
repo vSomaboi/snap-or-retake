@@ -1,0 +1,49 @@
+# Step 19: step 15 at 1024 px instead of 768 (the resize cache itself, no further downscale).
+# python -m src.train --fold 0 --config configs/step19_convnext_1024.yaml --out models/step19_convnext_1024
+# Changed from configs/step15_drop_path.yaml, and why:
+#   data.image_size 1024: error analysis of steps 15, 17 and 18 (their mean): the worst 100 photographs
+#                   (5.6 %) carry 44 % of the squared error, and they are mostly photographs where the
+#                   text is too small at 768 px. The 946 x 2048 camera (one photographer, 50 photographs)
+#                   has RMSE 0.179 and is underestimated by 0.115: its page is only ~300 px wide at
+#                   768 px, so a sharp page and a blurred one of the same page look alike; 7 pt fonts
+#                   have RMSE 0.182. At 1024 px the letters are 1.33x larger, and the cache (long side
+#                   1024) is used as it is. Steps 3 (MobileNetV4) and 13 (ResNet-18) gained nothing at
+#                   1024 px, but ConvNeXt-tiny is the stronger network and these errors are about pixels.
+#   train.batch_size 4, accum_steps 4: 1.8x the activations of 768 px; 4 x 4 is still 16 photographs
+#                   per optimiser step, and ConvNeXt has LayerNorm, not BatchNorm, so the smaller batch
+#                   changes nothing else.
+# Step 18 (drop_path 0.2) did not help, so this builds on step 15.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 1024               # the network sees a grey square of this size: the change of this step
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: convnext_tiny.fb_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  dropout: 0.0                   # before the head, as in step 1
+  drop_path: 0.1                 # stochastic depth in the backbone, as in step 15
+
+train:
+  epochs: 12
+  batch_size: 4                  # 1024 px: half of step 15's 8, see accum_steps
+  accum_steps: 4                 # batches per optimiser step: 16 photographs, as in step 15
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in step 1
+  backbone_lr_mult: 0.1          # the pretrained backbone at lr * 0.1 = 2e-4 (the lab's trial: 3e-4)
+  weight_decay: 0.05             # AdamW, on weights only; ConvNeXt's own pretraining value too
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # float16 on a T4 (no bfloat16 there): tensor cores, half the activations
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
