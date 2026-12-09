@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torch.utils.data import DataLoader
 
 from src import tracking
@@ -152,6 +153,19 @@ def main() -> None:
     print(f"precision: {amp_dtype(dev, t['amp']) or torch.float32}")
     log = []
 
+    # Weight EMA (train.ema_decay, e.g. 0.99): a copy of the network whose
+    # weights follow the trained ones as an exponential moving average,
+    # updated after every optimiser step: ema = decay * ema + (1 - decay) * w.
+    # The trained weights jump around the good solution from batch to batch
+    # (val RMSE moves by 0.01-0.03 between epochs); their average lies nearer
+    # its middle. 1 / (1 - decay) is roughly how many recent steps it
+    # averages: 0.99 -> ~100, about the last epoch at batch 16. When on, the
+    # EMA network is what is validated, saved and predicted with; the trained
+    # one's val RMSE is logged beside it (val_rmse_raw). The fine-tuning phase
+    # only: a linear probe (5a) moves only the head.
+    ema_decay = t.get("ema_decay", 0.0)
+    ema = None
+
     def run_epochs(opt, sched, epochs: int, phase: str) -> None:
         """Train for `epochs` epochs with this optimiser and schedule, logging each one."""
         for _ in range(epochs):
@@ -167,7 +181,9 @@ def main() -> None:
             row = {"epoch": epoch, "phase": phase, "train_rmse": math.sqrt(np.mean(losses)),
                    "seconds": round(time.time() - start)}
             if val_dl is not None:
-                row["val_rmse"] = rmse(va[TARGET], predict(model, val_dl, t["amp"]))
+                row["val_rmse"] = rmse(va[TARGET], predict(kept(), val_dl, t["amp"]))
+                if ema is not None:
+                    row["val_rmse_raw"] = rmse(va[TARGET], predict(model, val_dl, t["amp"]))
             log.append(row)
             tracking.log({k: v for k, v in row.items() if k != "phase"} | {"lr": sched.get_last_lr()[-1]})
             print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}"
@@ -195,7 +211,13 @@ def main() -> None:
         scaler.update()
         sched.step()
         opt.zero_grad(set_to_none=True)
+        if ema is not None:
+            ema.update_parameters(model)
         return loss.item()
+
+    def kept() -> torch.nn.Module:
+        """The network that is validated and saved: the EMA copy when there is one."""
+        return model if ema is None else ema.module
 
     # --- 5a. Linear probe first (LP-FT, Kumar et al. 2022), if the config asks
     # for it. A head that starts near zero sends large, uninformative gradients
@@ -222,8 +244,14 @@ def main() -> None:
         model.freeze_backbone = False
 
     # --- 5b. Fine-tuning: the whole network.
-    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"],
-                                         t.get("backbone_lr_mult", 1.0)), lr=t["lr"])
+    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"], t.get("backbone_lr_mult", 1.0),
+                                         t.get("layer_decay", 1.0)), lr=t["lr"])
+    if ema_decay:
+        # A copy of the weights as they are now, then averaged in after every
+        # step. use_buffers: buffers (BatchNorm statistics, if any) are
+        # averaged too, so the copy stays a consistent network.
+        ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema_decay), use_buffers=True)
+        print(f"weight EMA, decay {ema_decay}")
     total = t["epochs"] * steps_per_epoch
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
     run_epochs(opt, sched, t["epochs"], "finetune")
@@ -235,7 +263,7 @@ def main() -> None:
     # network and image size from the checkpoint alone.
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save({"config": cfg, "state_dict": model.state_dict(), "fold": a.fold},
+    torch.save({"config": cfg, "state_dict": kept().state_dict(), "fold": a.fold},
                out / f"{name}.pt")
     pd.DataFrame(log).to_csv(out / f"{name}_log.csv", index=False)
     summary = {}
@@ -243,7 +271,7 @@ def main() -> None:
         # One row per validation photograph: label, prediction and the columns
         # you need for error analysis. Pool the four folds' files for the
         # out-of-fold RMSE in EXPERIMENTS.md.
-        p = predict(model, val_dl, t["amp"])
+        p = predict(kept(), val_dl, t["amp"])
         res = va[["image_id", TARGET, "eval_ok", "family"]].assign(pred=p)
         res.to_csv(out / f"{name}_val.csv", index=False)
         # The reported score leaves out the 47 photographs with eval_ok = 0,

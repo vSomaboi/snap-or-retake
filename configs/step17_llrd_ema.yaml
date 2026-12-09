@@ -1,0 +1,52 @@
+# Step 17: step 15 with layer-wise learning-rate decay in the backbone and a weight EMA.
+# python -m src.train --fold 0 --config configs/step17_llrd_ema.yaml --out models/step17_llrd_ema
+# Changed from configs/step15_drop_path.yaml, and why (the logs of step 16, the same recipe: the
+# validation RMSE jumps up by 0.03-0.05 around the peak learning rate, epochs 2-8, and settles only
+# as the cosine brings the rate down; from epoch to epoch it still moves by 0.01-0.03):
+#   train.layer_decay 0.75: the backbone's lr falls stage by stage downwards (src/optim.py,
+#                   param_groups): the last stage at 0.75 x 2e-4, the first at 0.32x, the stem at
+#                   0.24x. The early stages' edge and texture detectors are what the label is about
+#                   and what ImageNet taught best, so they are moved least; the whole backbone
+#                   learns slower than in step 15, whose 2e-4 at batch 16 is high next to
+#                   ConvNeXt's own fine-tuning recipe (5e-5 at batch 512, layer decay 0.7-0.8).
+#   train.ema_decay 0.99: the saved, validated and predicting network is the exponential moving
+#                   average of the trained weights over roughly the last 100 optimiser steps (about
+#                   one epoch), which smooths the jumps; the trained network's val RMSE is logged
+#                   beside it as val_rmse_raw. ConvNeXt's own recipe also keeps an EMA.
+# Both aim at the same thing, a steadier fine-tuning, so they are one step.
+
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 768                # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: timm                     # smallcnn | timm (src/model.py, build_model)
+  name: convnext_tiny.fb_in1k
+  pretrained: true               # ImageNet weights to start from; a checkpoint never downloads them
+  dropout: 0.0                   # before the head, as in step 1
+  drop_path: 0.1                 # stochastic depth in the backbone: the change of this step
+
+train:
+  epochs: 12
+  batch_size: 8                  # step 1: 16; see accum_steps
+  accum_steps: 2                 # batches per optimiser step: 16 photographs, as in step 1
+  lr: 2.0e-3                     # the head's; warm-up then cosine, as in step 1
+  backbone_lr_mult: 0.1          # the pretrained backbone at lr * 0.1 = 2e-4 (the lab's trial: 3e-4)
+  weight_decay: 0.05             # AdamW, on weights only; ConvNeXt's own pretraining value too
+  layer_decay: 0.75             # lr x 0.75 per backbone stage downwards (src/optim.py)
+  ema_decay: 0.99                # the weights' moving average is what is kept (src/train.py)
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # float16 on a T4 (no bfloat16 there): tensor cores, half the activations
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
