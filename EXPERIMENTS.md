@@ -37,8 +37,15 @@ table, marked "no", and the next step builds on the last one that did.
 | 17 | step 15 with layer-wise learning-rate decay in the backbone (0.75 per stage downwards: last stage 0.75x) and a weight EMA (decay 0.99, about the last epoch's steps) | step 16's logs show the validation RMSE jumping up by 0.03-0.05 around the peak learning rate and still moving by 0.01-0.03 between late epochs, ConvNeXt's own fine-tuning recipe uses both: a lower lr for the early stages keeps the edge and texture detectors the label is about, and the average of the last steps' weights lies nearer the middle of where they jump around (the ensemble of steps 14 and 15 gained -4.5 SE from averaging) | `configs/step17_llrd_ema.yaml`; `python scripts/oof.py models/step17_llrd_ema --against models/step15_drop_path` | 0.1206 | 0.1169 | 0.1212 | 0.1053 | **0.1155** | no |
 | 18 | step 15 with stronger stochastic depth: drop_path 0.2 instead of 0.1 | step 15's drop_path 0.1 helped, but steps 15-17 still overfit (train RMSE ~0.06, validation ~0.12; fold 0 best at epoch 6, worse after); this regularises only the backbone and leaves the input alone | `configs/step18_drop_path02.yaml`; `python scripts/oof.py models/step18_drop_path02 --against models/step15_drop_path` | 0.1196 | 0.1089 | 0.1240 | 0.1085 | **0.1157** | no |
 | 19 | step 15 at 1024 px instead of 768, batch 4 with 4 batches accumulated per step (16 photographs, as before) | error analysis of steps 15, 17 and 18: the worst 100 photographs carry 44 % of the squared error, mostly where the text is too small at 768 px, steps 3 and 13 gained nothing at 1024 px, but on much weaker networks | `configs/step19_convnext_1024.yaml`; `python scripts/oof.py models/step19_convnext_1024 --against models/step15_drop_path` | 0.1238 | 0.1233 | 0.1327 | 0.1080 | **0.1218** | no |
+| 20 | ensemble: the mean of steps 15, 17 and 18 (ConvNeXt-tiny at 768 px; drop_path 0.1, + layer-wise lr decay and EMA, drop_path 0.2), photograph by photograph, the 4 fold checkpoints of each (12 in all) on the test set | steps 16-19 each changed the training of the same network without lowering the out-of-fold RMSE, but they ended in different places: 15 + 17 is already -3.4 SE and 15 + 18 -3.3 SE against step 15, so their errors are partly independent | configs of steps 15, 17, 18; `python scripts/oof.py models/step15_drop_path models/step17_llrd_ema models/step18_drop_path02 --against models/step15_drop_path`; test: `python -m src.predict <the 12 checkpoints> --out submissions/step20_ens_15_17_18.csv` | 0.1168 | 0.1118 | 0.1177 | 0.1065 | **0.1130** | yes |
 
 *Except for fp16, that we keep for the speed improvement.
 
-**Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
-checkpoint `<path or link>`.
+**Selected submissions** (two are selected on Kaggle):
+
+1. step 20, `submissions/step20_ens_15_17_18.csv`, public RMSE ____,
+   checkpoints: the 12 fold models of steps 15, 17 and 18, release
+   [`checkpoints-v1`](https://github.com/vSomaboi/snap-or-retake/releases/tag/checkpoints-v1)
+   (download and checksums: README, section "The selected submissions").
+2. step 15, `submissions/step15_drop_path.csv`, public RMSE 0.1333,
+   checkpoints: its 4 fold models, the `step15_drop_path__*` files of the same release.

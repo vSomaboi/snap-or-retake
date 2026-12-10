@@ -35,6 +35,89 @@ One run takes about 2 minutes on an NVIDIA RTX 3500 Ada laptop GPU and about
 20 minutes on **four laptop CPU cores**, so the reference itself needs no GPU.
 What you build on it probably will (see [below](#without-a-gpu-of-your-own)).
 
+## The selected submissions
+
+Two submissions are selected on Kaggle. Both are ConvNeXt-tiny networks at
+768 px, each trained four times (once per `group_strict` fold); the test
+prediction is the mean of the fold models. The whole path to them is in
+[`EXPERIMENTS.md`](EXPERIMENTS.md).
+
+| | experiment step | configs | out-of-fold RMSE | public RMSE | submission file |
+|---|---|---|---|---|---|
+| 1 | 15: ConvNeXt-tiny, drop_path 0.1 | `configs/step15_drop_path.yaml` | 0.1159 | 0.1333 | `submissions/step15_drop_path.csv` |
+| 2 | 20: mean of steps 15, 17 and 18 | `configs/step15_drop_path.yaml`, `configs/step17_llrd_ema.yaml`, `configs/step18_drop_path02.yaml` | 0.1130 | ____ | `submissions/step20_ens_15_17_18.csv` |
+
+### The checkpoints
+
+The 12 checkpoints (4 folds × steps 15, 17, 18; submission 1 uses the 4 of
+step 15) are 106 MiB each, too large for git. They are attached to the
+GitHub release
+[`checkpoints-v1`](https://github.com/vSomaboi/snap-or-retake/releases/tag/checkpoints-v1)
+of this repository, named `<step>__<file>`. Download them to where the
+commands below expect them and check them against
+[`checkpoints.sha256`](checkpoints.sha256):
+
+```bash
+base=https://github.com/vSomaboi/snap-or-retake/releases/download/checkpoints-v1
+for step in step15_drop_path step17_llrd_ema step18_drop_path02; do
+  for k in 0 1 2 3; do
+    f=convnext_tiny_768_fold${k}_seed42.pt
+    curl -fL --create-dirs -o models/$step/$f $base/${step}__$f
+  done
+done
+sha256sum -c checkpoints.sha256          # 12 lines, each ending in OK
+```
+
+| file | bytes | SHA-256 |
+|---|---|---|
+| `models/step15_drop_path/convnext_tiny_768_fold0_seed42.pt` | 111354337 | `8d952fefc59c95b68b19e7f471ec0f36122d808a0e1f40b8ea8304b54cd14b59` |
+| `models/step15_drop_path/convnext_tiny_768_fold1_seed42.pt` | 111354337 | `5a656f4374fe89291637ddae0599d167070b32e41f8fc5725623c070d00781e7` |
+| `models/step15_drop_path/convnext_tiny_768_fold2_seed42.pt` | 111354337 | `07761443d89b05cafbeafd279af32114a87f14b3a8836ae7841d4d744a5d7647` |
+| `models/step15_drop_path/convnext_tiny_768_fold3_seed42.pt` | 111354337 | `eb0acbd4c1e7620835303d37d6d380f6f25aa0e8c7a1cf1ff618fb997969eb8c` |
+| `models/step17_llrd_ema/convnext_tiny_768_fold0_seed42.pt` | 111354401 | `23d85879ece82e92b4849f2c65690109a6893ccb0bef318f23d1c780033542b6` |
+| `models/step17_llrd_ema/convnext_tiny_768_fold1_seed42.pt` | 111354401 | `af5952de9c3c80b01909085f97e1b6e31d26465821ece4dcdef4907b2cefb29c` |
+| `models/step17_llrd_ema/convnext_tiny_768_fold2_seed42.pt` | 111354401 | `e802a31102ce2f2497d2fbf99567280555b1f3c591c296ba3709b1ccbfa2b1c0` |
+| `models/step17_llrd_ema/convnext_tiny_768_fold3_seed42.pt` | 111354401 | `516a65ccc926f964d67bb2ecbc21e42ce1494ea92cfb713ee3594a16f83c706a` |
+| `models/step18_drop_path02/convnext_tiny_768_fold0_seed42.pt` | 111354337 | `eeda81f062b68710961a3cbe0ce2dceec5917f5e471a7fc0a35e533f60edab1f` |
+| `models/step18_drop_path02/convnext_tiny_768_fold1_seed42.pt` | 111354337 | `0902d8266efe276bf29f02ac3d5fc4b12726da60b91a4799c37003935d508635` |
+| `models/step18_drop_path02/convnext_tiny_768_fold2_seed42.pt` | 111354337 | `97ea05275824b7d1ad9055c8bb476b4e0dada47fa912b75bd6558ccb3d58cf51` |
+| `models/step18_drop_path02/convnext_tiny_768_fold3_seed42.pt` | 111354337 | `de144b3fd50db27ee5b82ede31e2161b26215505f7e2f6db1ece81066bdf1051` |
+
+### Predict with them
+
+With the data in place ([below](#the-data)) and the test photographs resized
+once (`python -m src.prepare`):
+
+```bash
+# submission 1: step 15, its 4 fold models
+docker compose run --rm dev python -m src.predict models/step15_drop_path/*.pt \
+    --batch-size 8 --out submissions/step15_drop_path.csv
+# submission 2: step 20, the 12 fold models of steps 15, 17 and 18
+docker compose run --rm dev python -m src.predict models/step15_drop_path/*.pt \
+    models/step17_llrd_ema/*.pt models/step18_drop_path02/*.pt \
+    --batch-size 8 --out submissions/step20_ens_15_17_18.csv
+```
+
+`--batch-size 8` fits a 4 GB GPU; a larger GPU takes the default.
+
+### Train them again
+
+Each step is four runs of `src.train`, one per fold, on a GPU (we used a
+Kaggle T4, float16; about 15 minutes per fold):
+
+```bash
+for step in step15_drop_path step17_llrd_ema step18_drop_path02; do
+  for k in 0 1 2 3; do
+    docker compose run --rm dev python -m src.train --fold $k \
+        --config configs/$step.yaml --out models/$step
+  done
+done
+```
+
+Each run also writes the fold's validation predictions (`*_val.csv`), from
+which `python scripts/oof.py models/step15_drop_path models/step17_llrd_ema
+models/step18_drop_path02` gives the out-of-fold RMSE of step 20.
+
 ## Set it up
 
 This folder is lab 3's Docker environment plus the reference code. How you
