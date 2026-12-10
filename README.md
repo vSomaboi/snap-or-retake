@@ -45,7 +45,7 @@ prediction is the mean of the fold models. The whole path to them is in
 | | experiment step | configs | out-of-fold RMSE | public RMSE | submission file |
 |---|---|---|---|---|---|
 | 1 | 15: ConvNeXt-tiny, drop_path 0.1 | `configs/step15_drop_path.yaml` | 0.1159 | 0.1333 | `submissions/step15_drop_path.csv` |
-| 2 | 20: mean of steps 15, 17 and 18 | `configs/step15_drop_path.yaml`, `configs/step17_llrd_ema.yaml`, `configs/step18_drop_path02.yaml` | 0.1130 | ____ | `submissions/step20_ens_15_17_18.csv` |
+| 2 | 20: mean of steps 15, 17 and 18 | `configs/step15_drop_path.yaml`, `configs/step17_llrd_ema.yaml`, `configs/step18_drop_path02.yaml` | 0.1130 | 0.13367 | `submissions/step20_ens_15_17_18.csv` |
 
 ### The checkpoints
 

@@ -43,7 +43,7 @@ table, marked "no", and the next step builds on the last one that did.
 
 **Selected submissions** (two are selected on Kaggle):
 
-1. step 20, `submissions/step20_ens_15_17_18.csv`, public RMSE ____,
+1. step 20, `submissions/step20_ens_15_17_18.csv`, public RMSE 0.13367,
    checkpoints: the 12 fold models of steps 15, 17 and 18, release
    [`checkpoints-v1`](https://github.com/vSomaboi/snap-or-retake/releases/tag/checkpoints-v1)
    (download and checksums: README, section "The selected submissions").
